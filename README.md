@@ -10,7 +10,7 @@ Multi-account OAuth 2.1 pool & protocol gateway for [Runable](https://runable.co
   - `POST /v1/chat/completions` (streaming SSE & non-streaming, including multimodal `image_url` / `input_image` parts and multi-turn `*-edit` image inheritance)
   - Returns HTTP `503` immediately before flushing streaming headers when no healthy account is available in the pool so upstream aggregators (e.g. New API) can fail over cleanly
 - **Auto-Pruning Local Image Cache (`/images/<id>.<ext>`)**: Caches Runable deliverable images locally, stages uploaded/base64 reference images over HTTPS for Runable's cloud sandbox, and automatically prunes expired / over-cap files (`RUNABLE_IMAGE_TTL_HOURS`, `RUNABLE_MAX_CACHED_IMAGES`)
-- **3D PaperCraft Atelier Admin Console (`/admin`)**: Interactive 3D floating paper-craft island console with Day/Night sky, Sun/Snow/Rain weather particles, clickable landmarks, OAuth 2.1 DCR + PKCE helper, pool strategy & account controls, 23-model image generation & image-to-image playground, and cache management
+- **3D Image Darkroom Atelier Admin Console (`/admin`)**: Interactive 3D floating island console with Day / Night / Darkroom lighting, Sun / Snow / Rain weather particles, live 3D artist easel & hanging Polaroid gallery showing recent cached outputs, OAuth 2.1 DCR + PKCE helper, pool strategy & account controls, per-account daily/monthly usage & estimated quota progress bars with `402` next-UTC-day auto-recovery + on-demand `runable_list_tasks` inspection, 23-model image generation & image-to-image playground, and cache management
 
 ## Quick Start (Docker Compose)
 

@@ -8,6 +8,7 @@ import {
 } from '../models.js';
 import { PoolRouter } from '../pool/router.js';
 import { StoreManager } from '../store.js';
+import { AccountTier } from '../types.js';
 import { renderAdminHtml } from './adminUi.js';
 import { McpGateway } from './mcpServer.js';
 import { sendJson } from './openai.js';
@@ -197,6 +198,46 @@ export class AdminGateway {
         const obj = (body ?? {}) as Record<string, unknown>;
         const stats = await this.store.pruneExpiredImages({ clearAll: obj.clearAll === true });
         return sendJson(res, 200, { ok: true, ...stats });
+      } catch (err: unknown) {
+        return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+
+    if (pathname === '/admin/api/account/quota' && req.method === 'POST') {
+      try {
+        const obj = (body ?? {}) as Record<string, unknown>;
+        const alias = String(obj.alias ?? '').trim();
+        const tier =
+          obj.tier === 'free' || obj.tier === 'pro' || obj.tier === 'max' || obj.tier === 'custom'
+            ? (obj.tier as AccountTier)
+            : undefined;
+        const parseOptNum = (v: unknown) =>
+          v === '' || v === undefined ? undefined : v === null ? null : Number(v);
+        const dailyLimit = parseOptNum(obj.dailyLimit);
+        const monthlyLimit = parseOptNum(obj.monthlyLimit);
+        const estCreditsPerImage = parseOptNum(obj.estCreditsPerImage);
+        const remainingCredits = parseOptNum(obj.remainingCredits);
+
+        await this.router.updateAccountQuota(alias, {
+          tier,
+          dailyLimit: typeof dailyLimit === 'number' ? dailyLimit : undefined,
+          monthlyLimit: typeof monthlyLimit === 'number' ? monthlyLimit : undefined,
+          estCreditsPerImage: typeof estCreditsPerImage === 'number' ? estCreditsPerImage : undefined,
+          remainingCredits: remainingCredits === null || typeof remainingCredits === 'number' ? remainingCredits : undefined
+        });
+        return sendJson(res, 200, { ok: true, alias });
+      } catch (err: unknown) {
+        return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+
+    if (pathname === '/admin/api/account/tasks' && req.method === 'POST') {
+      try {
+        const obj = (body ?? {}) as Record<string, unknown>;
+        const alias = String(obj.alias ?? '').trim();
+        const limit = typeof obj.limit === 'number' ? obj.limit : 10;
+        const out = await this.router.inspectAccountTasks(alias, limit);
+        return sendJson(res, 200, { ok: true, ...out });
       } catch (err: unknown) {
         return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }

@@ -1,8 +1,16 @@
 import { OAuthManager } from '../auth/oauth.js';
 import { resolveRunableModel, upgradeModelForEdit } from '../models.js';
 import { StoreManager } from '../store.js';
-import { ImageGenerationResult, McpToolDefinition, ReferenceImageInput, RunableAccount } from '../types.js';
+import { AccountTier, ImageGenerationResult, McpToolDefinition, ReferenceImageInput, RunableAccount } from '../types.js';
 import { ToolCallResult, UpstreamError, UpstreamMcpClient } from '../upstream/mcpClient.js';
+import {
+  ensureAccountQuota,
+  getNextUtcDayResetMs,
+  getUtcDateKeys,
+  isCreditExhaustedError,
+  recordAccountImageUsage,
+  TIER_PRESETS
+} from './quota.js';
 
 interface DeliverableRef {
   name: string;
@@ -30,6 +38,7 @@ export class PoolRouter {
         if (acc.status === 'COOLDOWN' && (!acc.cooldownUntil || acc.cooldownUntil <= now)) {
           acc.status = 'HEALTHY';
           acc.cooldownUntil = undefined;
+          if (acc.quota) acc.quota.exhaustedAt = undefined;
         }
       }
     });
@@ -151,19 +160,128 @@ export class PoolRouter {
 
   private async markError(alias: string, message: string, httpStatus?: number): Promise<void> {
     const cooldownMs = this.store.getConfig().cooldownSeconds * 1000;
+    const now = Date.now();
     await this.store.mutate((d) => {
       const acc = d.accounts.find((a) => a.alias === alias);
       if (!acc) return;
       acc.errorCount += 1;
       acc.lastError = message;
-      acc.lastErrorAt = Date.now();
+      acc.lastErrorAt = now;
       if (httpStatus === 401) {
         acc.status = 'NEEDS_REAUTH';
-      } else if (httpStatus === 402 || httpStatus === 429) {
+      } else if (isCreditExhaustedError(message, httpStatus)) {
+        const quota = ensureAccountQuota(acc);
         acc.status = 'COOLDOWN';
-        acc.cooldownUntil = Date.now() + cooldownMs;
+        quota.exhaustedAt = now;
+        quota.calibratedRemaining = 0;
+        if (quota.dailyLimit > 0) {
+          quota.calibratedDayKey = getUtcDateKeys(now).dayKey;
+          acc.cooldownUntil = getNextUtcDayResetMs(now);
+        } else {
+          acc.cooldownUntil = now + Math.max(cooldownMs, 6 * 3600_000);
+        }
+      } else if (httpStatus === 429) {
+        acc.status = 'COOLDOWN';
+        acc.cooldownUntil = now + cooldownMs;
       }
     });
+  }
+
+  async updateAccountQuota(
+    alias: string,
+    input: {
+      tier?: AccountTier;
+      dailyLimit?: number;
+      monthlyLimit?: number;
+      estCreditsPerImage?: number;
+      remainingCredits?: number | null;
+    }
+  ): Promise<RunableAccount> {
+    const cleanAlias = alias.trim();
+    if (!cleanAlias) throw new Error('alias is required');
+    const now = Date.now();
+    return await this.store.mutate((d) => {
+      const acc = d.accounts.find((a) => a.alias === cleanAlias);
+      if (!acc) throw new Error(`Account "${cleanAlias}" not found`);
+      const quota = ensureAccountQuota(acc);
+
+      if (input.tier && input.tier in TIER_PRESETS) {
+        quota.tier = input.tier;
+        const preset = TIER_PRESETS[input.tier];
+        if (input.dailyLimit === undefined) quota.dailyLimit = preset.dailyLimit;
+        if (input.monthlyLimit === undefined) quota.monthlyLimit = preset.monthlyLimit;
+        if (input.estCreditsPerImage === undefined) quota.estCreditsPerImage = preset.estCreditsPerImage;
+      }
+      if (typeof input.dailyLimit === 'number' && Number.isFinite(input.dailyLimit) && input.dailyLimit >= 0) {
+        quota.dailyLimit = Math.round(input.dailyLimit);
+      }
+      if (typeof input.monthlyLimit === 'number' && Number.isFinite(input.monthlyLimit) && input.monthlyLimit >= 0) {
+        quota.monthlyLimit = Math.round(input.monthlyLimit);
+      }
+      if (
+        typeof input.estCreditsPerImage === 'number' &&
+        Number.isFinite(input.estCreditsPerImage) &&
+        input.estCreditsPerImage >= 0
+      ) {
+        quota.estCreditsPerImage = Math.round(input.estCreditsPerImage);
+      }
+
+      if (input.remainingCredits === null) {
+        quota.calibratedRemaining = undefined;
+        quota.calibratedAt = undefined;
+        quota.calibratedDayKey = undefined;
+      } else if (
+        typeof input.remainingCredits === 'number' &&
+        Number.isFinite(input.remainingCredits) &&
+        input.remainingCredits >= 0
+      ) {
+        quota.calibratedRemaining = Math.round(input.remainingCredits);
+        quota.calibratedAt = now;
+        quota.calibratedDayKey = getUtcDateKeys(now).dayKey;
+        if (quota.calibratedRemaining > 0 && quota.exhaustedAt) {
+          quota.exhaustedAt = undefined;
+          if (acc.status === 'COOLDOWN') {
+            acc.status = 'HEALTHY';
+            acc.cooldownUntil = undefined;
+          }
+        }
+      }
+
+      acc.updatedAt = now;
+      return acc;
+    });
+  }
+
+  async inspectAccountTasks(
+    alias: string,
+    limit = 10
+  ): Promise<{
+    alias: string;
+    tasks: Array<{ taskId: string; title: string; status: string; url?: string }>;
+    rawText: string;
+  }> {
+    const cleanAlias = alias.trim();
+    const account = this.store.getAccounts().find((a) => a.alias === cleanAlias);
+    if (!account) throw new Error(`Account "${cleanAlias}" not found`);
+    const token = await this.getFreshToken(account);
+    const clampedLimit = Math.max(1, Math.min(30, Math.round(limit || 10)));
+    const { result } = await this.callToolWithTokenRefresh(
+      account,
+      token,
+      'runable_list_tasks',
+      { limit: clampedLimit },
+      25_000
+    );
+    const rawTasks = Array.isArray(result.structuredContent?.tasks)
+      ? (result.structuredContent!.tasks as Array<Record<string, unknown>>)
+      : [];
+    const tasks = rawTasks.map((t) => ({
+      taskId: String(t.taskId ?? t.id ?? ''),
+      title: String(t.title ?? ''),
+      status: String(t.status ?? ''),
+      url: typeof t.url === 'string' ? t.url : undefined
+    }));
+    return { alias: account.alias, tasks, rawText: result.text };
   }
 
   async inspectUpstreamTools(preferredAlias?: string): Promise<McpToolDefinition[]> {
@@ -434,6 +552,14 @@ export class PoolRouter {
           });
         }
       }
+    }
+
+    if (cachedImages.length > 0) {
+      const modelKey = resolved.requestedId || options.model || 'runable-image';
+      await this.store.mutate((d) => {
+        const acc = d.accounts.find((a) => a.alias === taskOut.routedAccount);
+        if (acc) recordAccountImageUsage(acc, modelKey);
+      });
     }
 
     return {

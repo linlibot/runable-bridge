@@ -9,6 +9,29 @@ export interface McpToolDefinition {
   inputSchema: Record<string, unknown>;
 }
 
+export type AccountTier = 'free' | 'pro' | 'max' | 'custom';
+
+export interface AccountUsageStats {
+  dayKey: string;
+  monthKey: string;
+  todayRequests: number;
+  monthRequests: number;
+  todayEstimatedCredits: number;
+  monthEstimatedCredits: number;
+  byModel: Record<string, number>;
+}
+
+export interface AccountQuotaConfig {
+  tier: AccountTier;
+  dailyLimit: number;
+  monthlyLimit: number;
+  estCreditsPerImage: number;
+  calibratedRemaining?: number;
+  calibratedAt?: number;
+  calibratedDayKey?: string;
+  exhaustedAt?: number;
+}
+
 export interface RunableAccount {
   alias: string;
   userId?: string;
@@ -28,6 +51,8 @@ export interface RunableAccount {
   lastError?: string;
   lastErrorAt?: number;
   lastSuccessAt?: number;
+  usage?: AccountUsageStats;
+  quota?: AccountQuotaConfig;
   createdAt: number;
   updatedAt: number;
 }

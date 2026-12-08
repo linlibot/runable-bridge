@@ -509,3 +509,194 @@ test('mid-task 401 on runable_get_task refreshes OAuth token and succeeds', asyn
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('usage tracking, quota calibration, 402 next-day exhaustion failover, and account task lookup', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'runable-bridge-quota-'));
+  const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const auth = (init?.headers as Record<string, string> | undefined)?.Authorization || '';
+    if (url === 'https://signed.e2b.app/q.png') {
+      return new Response(fakePng, { status: 200, headers: { 'content-type': 'image/png' } });
+    }
+    if (url === 'https://api.runable.com/api/mcp') {
+      const req = JSON.parse(String(init?.body || '{}')) as { id?: number; method: string; params?: { name?: string } };
+      if (req.method === 'initialize') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: '2025-03-26' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'mcp-session-id': 'sess-q' }
+        });
+      }
+      if (req.method === 'notifications/initialized') return new Response('', { status: 204 });
+      if (req.method === 'tools/list') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: req.id,
+            result: {
+              tools: [
+                { name: 'runable_start_task', inputSchema: { type: 'object', properties: { prompt: { type: 'string' } } } },
+                { name: 'runable_get_task', inputSchema: { type: 'object', properties: { taskId: { type: 'string' }, mode: { type: 'string' } } } },
+                { name: 'runable_get_deliverable', inputSchema: { type: 'object', properties: { taskId: { type: 'string' }, name: { type: 'string' } } } },
+                { name: 'runable_list_tasks', inputSchema: { type: 'object', properties: { limit: { type: 'number' } } } }
+              ]
+            }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (req.method === 'tools/call') {
+        const name = req.params?.name;
+        if (name === 'runable_list_tasks') {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: req.id,
+              result: {
+                content: [{ type: 'text', text: 't-1 — Studio Test (completed)' }],
+                structuredContent: {
+                  tasks: [{ taskId: 't-1', title: 'Studio Test', status: 'completed', url: 'https://runable.com/chat/t-1' }]
+                }
+              }
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        if (name === 'runable_start_task') {
+          // Account q-1 hits 402 credit exhaustion; failover routes to q-2
+          if (auth === 'Bearer tok-q1') {
+            return new Response(JSON.stringify({ error: 'Insufficient credits' }), {
+              status: 402,
+              headers: { 'content-type': 'application/json' }
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: req.id,
+              result: {
+                content: [{ type: 'text', text: 'Started' }],
+                structuredContent: {
+                  taskId: 'task-q2',
+                  status: 'completed',
+                  working: false,
+                  reply: 'Done',
+                  deliverables: [{ name: 'q.png', previewType: 'canvas' }]
+                }
+              }
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        if (name === 'runable_get_deliverable') {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: req.id,
+              result: {
+                content: [{ type: 'resource_link', name: 'q.png', uri: 'https://signed.e2b.app/q.png', mimeType: 'image/png' }]
+              }
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+      }
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const app = await createGatewayApp({ dataDir: tmpDir, host: '127.0.0.1', port: 0, fetchImpl: mockFetch });
+  await app.store.mutate((d) => {
+    d.config.strategy = 'sequential_drain';
+    d.accounts.push(
+      {
+        alias: 'q-1',
+        accessToken: 'tok-q1',
+        status: 'HEALTHY',
+        priority: 1,
+        successCount: 0,
+        errorCount: 0,
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      },
+      {
+        alias: 'q-2',
+        accessToken: 'tok-q2',
+        status: 'HEALTHY',
+        priority: 2,
+        successCount: 0,
+        errorCount: 0,
+        createdAt: Date.now() + 1,
+        updatedAt: Date.now() + 1
+      }
+    );
+  });
+  const { port } = await app.start();
+  const base = `http://127.0.0.1:${port}`;
+  const key = app.store.getConfig().gatewayApiKey;
+  const adminPw = app.store.getConfig().adminPassword;
+
+  try {
+    // Calibrate q-2 to 1200 remaining credits, 150 est credits/image
+    const calRes = await fetch(`${base}/admin/api/account/quota`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminPw}` },
+      body: JSON.stringify({ alias: 'q-2', tier: 'free', remainingCredits: 1200, estCreditsPerImage: 150 })
+    });
+    assert.equal(calRes.status, 200);
+
+    // Run image generation -> q-1 gets 402 exhausted, fails over to q-2 and succeeds!
+    const genRes = await fetch(`${base}/v1/images/generations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+      body: JSON.stringify({ model: 'runable-flux-2-turbo', prompt: 'Minimal clockwork lantern' })
+    });
+    assert.equal(genRes.status, 200);
+    const genJson = JSON.parse((await genRes.text()).trim()) as { runable_meta: { account: string }; data: Array<{ url: string }> };
+    assert.equal(genJson.runable_meta.account, 'q-2');
+    assert.equal(genJson.data.length, 1);
+
+    // Inspect admin state: q-1 exhausted until next UTC reset; q-2 remaining decremented 1200 -> 1050
+    const stRes = await fetch(`${base}/admin/api/state`, {
+      headers: { Authorization: `Bearer ${adminPw}` }
+    });
+    const st = (await stRes.json()) as {
+      pool: {
+        summary: { todayRequests: number; exhaustedCount: number };
+        accounts: Array<{
+          alias: string;
+          status: string;
+          usage: { todayRequests: number; byModel: Record<string, number> };
+          quota: { exhausted: boolean; estimatedRemaining: number; nextResetAt: string | null };
+        }>;
+      };
+    };
+    assert.equal(st.pool.summary.todayRequests, 1);
+    assert.equal(st.pool.summary.exhaustedCount, 1);
+    const q1 = st.pool.accounts.find((a) => a.alias === 'q-1')!;
+    const q2 = st.pool.accounts.find((a) => a.alias === 'q-2')!;
+    assert.equal(q1.status, 'COOLDOWN');
+    assert.equal(q1.quota.exhausted, true);
+    assert.equal(q1.quota.estimatedRemaining, 0);
+    assert.ok(q1.quota.nextResetAt && Date.parse(q1.quota.nextResetAt) > Date.now());
+    assert.equal(q2.usage.todayRequests, 1);
+    assert.equal(q2.usage.byModel['runable-flux-2-turbo'], 1);
+    assert.equal(q2.quota.estimatedRemaining, 1050);
+
+    // Inspect remote tasks via official runable_list_tasks
+    const tasksRes = await fetch(`${base}/admin/api/account/tasks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminPw}` },
+      body: JSON.stringify({ alias: 'q-2', limit: 5 })
+    });
+    assert.equal(tasksRes.status, 200);
+    const tasksJson = (await tasksRes.json()) as { ok: boolean; tasks: Array<{ taskId: string; title: string }> };
+    assert.equal(tasksJson.ok, true);
+    assert.equal(tasksJson.tasks.length, 1);
+    assert.equal(tasksJson.tasks[0].taskId, 't-1');
+  } finally {
+    await app.stop();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

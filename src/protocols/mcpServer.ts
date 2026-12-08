@@ -2,6 +2,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { IncomingMessage, ServerResponse } from 'node:http';
+import { computeAccountQuotaSnapshot } from '../pool/quota.js';
 import { PoolRouter } from '../pool/router.js';
 import { StoreManager } from '../store.js';
 import { McpToolDefinition } from '../types.js';
@@ -278,26 +279,40 @@ export class McpGateway {
     await this.router.refreshRecoverableAccounts();
     const now = Date.now();
     const cfg = this.store.getConfig();
-    const accounts = this.store.getAccounts().map((a) => ({
-      alias: a.alias,
-      status: a.status,
-      email: a.email ?? null,
-      name: a.name ?? null,
-      userId: a.userId ?? null,
-      hasRefreshToken: Boolean(a.refreshToken),
-      expiresInSec: a.expiresAt ? Math.max(0, Math.floor((a.expiresAt - now) / 1000)) : null,
-      successCount: a.successCount,
-      errorCount: a.errorCount,
-      cooldownRemainingSec: a.cooldownUntil && a.cooldownUntil > now ? Math.ceil((a.cooldownUntil - now) / 1000) : 0,
-      lastError: a.lastError ?? null,
-      lastSuccessAt: a.lastSuccessAt ? new Date(a.lastSuccessAt).toISOString() : null
-    }));
+    const accounts = this.store.getAccounts().map((a) => {
+      const snap = computeAccountQuotaSnapshot(a, now);
+      return {
+        alias: a.alias,
+        status: a.status,
+        email: a.email ?? null,
+        name: a.name ?? null,
+        userId: a.userId ?? null,
+        hasRefreshToken: Boolean(a.refreshToken),
+        expiresInSec: a.expiresAt ? Math.max(0, Math.floor((a.expiresAt - now) / 1000)) : null,
+        successCount: a.successCount,
+        errorCount: a.errorCount,
+        cooldownRemainingSec: a.cooldownUntil && a.cooldownUntil > now ? Math.ceil((a.cooldownUntil - now) / 1000) : 0,
+        lastError: a.lastError ?? null,
+        lastSuccessAt: a.lastSuccessAt ? new Date(a.lastSuccessAt).toISOString() : null,
+        usage: snap.usage,
+        quota: snap.quota
+      };
+    });
+
+    const summary = {
+      todayRequests: accounts.reduce((s, a) => s + a.usage.todayRequests, 0),
+      monthRequests: accounts.reduce((s, a) => s + a.usage.monthRequests, 0),
+      todayEstimatedCredits: accounts.reduce((s, a) => s + a.usage.todayEstimatedCredits, 0),
+      totalEstimatedRemaining: accounts.reduce((s, a) => s + (a.quota.estimatedRemaining ?? 0), 0),
+      exhaustedCount: accounts.filter((a) => a.quota.exhausted).length
+    };
 
     return {
       strategy: cfg.strategy,
       total: accounts.length,
       healthy: accounts.filter((a) => a.status === 'HEALTHY').length,
       upstreamToolsCount: this.store.getData().upstreamTools.length,
+      summary,
       accounts
     };
   }
@@ -321,6 +336,7 @@ export class McpGateway {
             if (acc.status === 'COOLDOWN') acc.status = 'HEALTHY';
             acc.cooldownUntil = undefined;
             acc.lastError = undefined;
+            if (acc.quota) acc.quota.exhaustedAt = undefined;
           }
         }
       });

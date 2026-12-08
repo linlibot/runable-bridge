@@ -433,6 +433,49 @@ export function renderAdminHtml(): string {
     .pill-amber { background: rgba(245, 158, 11, 0.18); color: #FBBF24; }
     .pill-rose { background: rgba(251, 113, 133, 0.18); color: #FDA4AF; }
     .pill-muted { background: rgba(148, 163, 184, 0.16); color: #CBD5E1; }
+    .pill-gold { background: rgba(212, 175, 106, 0.18); color: var(--gold); }
+
+    .quota-bar {
+      width: 100%;
+      height: 7px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+    }
+    .quota-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.28s ease;
+    }
+    .quota-editor {
+      margin-top: 6px;
+      padding: 10px;
+      border-radius: 10px;
+      background: rgba(15, 18, 25, 0.85);
+      border: 1px solid rgba(212, 175, 106, 0.25);
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .tasks-box {
+      margin-top: 6px;
+      padding: 9px 10px;
+      border-radius: 10px;
+      background: rgba(8, 10, 15, 0.82);
+      border: 1px solid rgba(76, 201, 176, 0.24);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 11.5px;
+    }
+    .task-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .task-row a { color: var(--gold); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .task-row a:hover { text-decoration: underline; }
 
     .ratio-row { display: flex; flex-wrap: wrap; gap: 6px; }
     .ratio-chip {
@@ -730,6 +773,15 @@ export function renderAdminHtml(): string {
         <!-- Tab 2: Account Pool -->
         <div id="pane-pool" class="hidden" style="display:flex;flex-direction:column;gap:14px">
           <div class="card-box">
+            <h3 class="card-title serif"><span>账号池用量与预估额度</span><span class="pill pill-gold mono" id="poolSummaryTag">-</span></h3>
+            <div class="kv-row" style="margin-bottom:0;flex-wrap:wrap">
+              <div><div class="kv-label">今日出图</div><div class="kv-val mono" id="sumToday">-</div></div>
+              <div><div class="kv-label">本月出图</div><div class="kv-val mono" id="sumMonth">-</div></div>
+              <div><div class="kv-label">预估可用积分</div><div class="kv-val mono" id="sumRemain">-</div></div>
+              <div><div class="kv-label">已耗尽(402)</div><div class="kv-val mono" id="sumExhausted">-</div></div>
+            </div>
+          </div>
+          <div class="card-box">
             <h3 class="card-title serif">
               <span>路由调度策略</span>
               <button type="button" class="btn btn-sm" id="resetAllCdBtn">解除全部冷却</button>
@@ -978,7 +1030,13 @@ export function renderAdminHtml(): string {
       const healthy = d.pool.healthy || 0;
       const total = d.pool.total || 0;
       const cacheCount = d.cache ? d.cache.count : 0;
-      $('healthText').textContent = '账号 ' + healthy + '/' + total + ' · 缓存 ' + cacheCount + ' 张 · ' + (d.models?.allIds?.length || 0) + ' 模型';
+      const sum = d.pool.summary || { todayRequests: 0, monthRequests: 0, totalEstimatedRemaining: 0, exhaustedCount: 0 };
+      $('healthText').textContent = '账号 ' + healthy + '/' + total + ' · 今日 ' + sum.todayRequests + ' 次 · 预估余 ' + sum.totalEstimatedRemaining + ' · 缓存 ' + cacheCount;
+      $('sumToday').textContent = sum.todayRequests + ' 次';
+      $('sumMonth').textContent = sum.monthRequests + ' 次';
+      $('sumRemain').textContent = String(sum.totalEstimatedRemaining);
+      $('sumExhausted').textContent = sum.exhaustedCount + ' 个';
+      $('poolSummaryTag').textContent = d.pool.strategy === 'sequential_drain' ? '顺序耗尽' : '均衡轮询';
 
       $('mcpUrl').textContent = d.baseUrl + '/mcp';
       $('oaiUrl').textContent = d.baseUrl + '/v1';
@@ -1023,15 +1081,53 @@ export function renderAdminHtml(): string {
           const pill = document.createElement('span');
           const cls = a.status === 'HEALTHY' ? 'pill-jade' : a.status === 'COOLDOWN' ? 'pill-amber' : a.status === 'NEEDS_REAUTH' ? 'pill-rose' : 'pill-muted';
           pill.className = 'pill ' + cls;
-          pill.textContent = a.status;
+          pill.textContent = a.quota?.exhausted ? 'EXHAUSTED (402)' : a.status;
+          const badges = document.createElement('div');
+          badges.style.cssText = 'display:flex;gap:5px;align-items:center';
+          const tierBadge = document.createElement('span');
+          tierBadge.className = 'pill pill-gold mono';
+          tierBadge.textContent = (a.quota?.tier || 'free').toUpperCase();
+          badges.appendChild(tierBadge);
+          badges.appendChild(pill);
           top.appendChild(left);
-          top.appendChild(pill);
+          top.appendChild(badges);
           item.appendChild(top);
+
+          const q = a.quota || { effectiveBudget: 1500, estimatedRemaining: 1500, usedPercent: 0, tier: 'free', dailyLimit: 1500, monthlyLimit: 15000, estCreditsPerImage: 100 };
+          const u = a.usage || { todayRequests: 0, monthRequests: 0, todayEstimatedCredits: 0 };
+
+          const quotaRow = document.createElement('div');
+          quotaRow.className = 'mono';
+          quotaRow.style.cssText = 'display:flex;justify-content:space-between;font-size:11.5px;color:#E5DFD3';
+          const qLeft = document.createElement('span');
+          qLeft.textContent = '今日 ' + u.todayRequests + ' 次 / 本月 ' + u.monthRequests + ' 次';
+          const qRight = document.createElement('span');
+          qRight.style.color = q.usedPercent >= 90 ? '#FDA4AF' : q.usedPercent >= 65 ? '#FBBF24' : '#4CC9B0';
+          qRight.textContent = q.estimatedRemaining !== null
+            ? ('预估余 ' + q.estimatedRemaining + (q.effectiveBudget > 0 ? ' / ' + q.effectiveBudget : ''))
+            : '自定义无上限';
+          quotaRow.appendChild(qLeft);
+          quotaRow.appendChild(qRight);
+          item.appendChild(quotaRow);
+
+          const bar = document.createElement('div');
+          bar.className = 'quota-bar';
+          const fill = document.createElement('div');
+          fill.className = 'quota-fill';
+          const pct = Math.max(0, Math.min(100, q.usedPercent || 0));
+          fill.style.width = pct + '%';
+          fill.style.background = pct >= 90 ? '#FB7185' : pct >= 65 ? '#F59E0B' : '#4CC9B0';
+          bar.appendChild(fill);
+          item.appendChild(bar);
 
           const meta = document.createElement('div');
           meta.className = 'mono';
-          meta.style.cssText = 'font-size:11.5px;color:#9CA2B0';
-          meta.textContent = '成功/失败: ' + a.successCount + '/' + a.errorCount + ' · ' + (a.hasRefreshToken ? 'Refresh ✓' : '无 Refresh') + (a.expiresInSec !== null ? ' · 剩余 ' + Math.round(a.expiresInSec / 60) + 'm' : '');
+          meta.style.cssText = 'font-size:11px;color:#9CA2B0';
+          let metaText = '累计成功/失败: ' + a.successCount + '/' + a.errorCount + ' · ' + (a.hasRefreshToken ? 'Refresh ✓' : '无 Refresh') + (a.expiresInSec !== null ? ' · Token ' + Math.round(a.expiresInSec / 60) + 'm' : '');
+          if (q.exhausted && q.nextResetAt) {
+            metaText += ' · 预计恢复: ' + new Date(q.nextResetAt).toLocaleString();
+          }
+          meta.textContent = metaText;
           item.appendChild(meta);
 
           const ops = document.createElement('div');
@@ -1052,6 +1148,18 @@ export function renderAdminHtml(): string {
             ops.appendChild(cdBtn);
           }
 
+          const calBtn = document.createElement('button');
+          calBtn.type = 'button';
+          calBtn.className = 'btn btn-sm';
+          calBtn.textContent = '校准额度';
+          ops.appendChild(calBtn);
+
+          const tasksBtn = document.createElement('button');
+          tasksBtn.type = 'button';
+          tasksBtn.className = 'btn btn-sm';
+          tasksBtn.textContent = '查远端任务';
+          ops.appendChild(tasksBtn);
+
           const delBtn = document.createElement('button');
           delBtn.type = 'button';
           delBtn.className = 'btn btn-sm btn-danger';
@@ -1060,6 +1168,119 @@ export function renderAdminHtml(): string {
           ops.appendChild(delBtn);
 
           item.appendChild(ops);
+
+          // Inline Quota Calibration Editor (hidden by default)
+          const editor = document.createElement('div');
+          editor.className = 'quota-editor hidden';
+
+          const tierWrap = document.createElement('div');
+          const tierLbl = document.createElement('label');
+          tierLbl.className = 'field-label';
+          tierLbl.textContent = '套餐档位';
+          const tierSel = document.createElement('select');
+          for (const [val, txt] of [['free', 'Free (1500/日)'], ['pro', 'Pro (20000/月)'], ['max', 'Max (100000/月)'], ['custom', '自定义']]) {
+            const opt = document.createElement('option');
+            opt.value = val;
+            opt.textContent = txt;
+            if ((q.tier || 'free') === val) opt.selected = true;
+            tierSel.appendChild(opt);
+          }
+          tierWrap.appendChild(tierLbl);
+          tierWrap.appendChild(tierSel);
+
+          const remWrap = document.createElement('div');
+          const remLbl = document.createElement('label');
+          remLbl.className = 'field-label';
+          remLbl.textContent = '校准当前剩余积分（可选）';
+          const remInp = document.createElement('input');
+          remInp.type = 'text';
+          remInp.placeholder = '留空按预算自动估算';
+          remInp.value = q.estimatedRemaining !== null ? String(q.estimatedRemaining) : '';
+          remWrap.appendChild(remLbl);
+          remWrap.appendChild(remInp);
+
+          const costWrap = document.createElement('div');
+          const costLbl = document.createElement('label');
+          costLbl.className = 'field-label';
+          costLbl.textContent = '单次生图预估消耗';
+          const costInp = document.createElement('input');
+          costInp.type = 'text';
+          costInp.value = String(q.estCreditsPerImage ?? 100);
+          costWrap.appendChild(costLbl);
+          costWrap.appendChild(costInp);
+
+          const saveWrap = document.createElement('div');
+          saveWrap.style.cssText = 'display:flex;align-items:flex-end;gap:6px';
+          const saveBtn = document.createElement('button');
+          saveBtn.type = 'button';
+          saveBtn.className = 'btn btn-sm btn-brass';
+          saveBtn.style.flex = '1';
+          saveBtn.textContent = '保存校准';
+          saveBtn.addEventListener('click', async () => {
+            const payload = {
+              alias: a.alias,
+              tier: tierSel.value,
+              estCreditsPerImage: Number(costInp.value || 100)
+            };
+            const trimmedRem = remInp.value.trim();
+            payload.remainingCredits = trimmedRem === '' ? null : Number(trimmedRem);
+            const r = await api('/admin/api/account/quota', 'POST', payload);
+            if (r.data.ok) { showToast('已更新 ' + a.alias + ' 额度配置'); await refreshState(); }
+            else showToast('保存失败：' + (r.data.error || r.status));
+          });
+          saveWrap.appendChild(saveBtn);
+
+          editor.appendChild(tierWrap);
+          editor.appendChild(remWrap);
+          editor.appendChild(costWrap);
+          editor.appendChild(saveWrap);
+          item.appendChild(editor);
+
+          calBtn.addEventListener('click', () => editor.classList.toggle('hidden'));
+
+          // Inline Remote Tasks Inspector Box (on-demand via official runable_list_tasks)
+          const tasksBox = document.createElement('div');
+          tasksBox.className = 'tasks-box hidden';
+          item.appendChild(tasksBox);
+
+          tasksBtn.addEventListener('click', async () => {
+            tasksBox.classList.remove('hidden');
+            tasksBox.textContent = '正在向 Runable 查询最近任务记录…';
+            const r = await api('/admin/api/account/tasks', 'POST', { alias: a.alias, limit: 8 });
+            tasksBox.textContent = '';
+            if (!r.data.ok) {
+              tasksBox.textContent = '查询失败：' + (r.data.error || r.status);
+              return;
+            }
+            const tasks = r.data.tasks || [];
+            if (!tasks.length) {
+              tasksBox.textContent = '该账号暂无最近远端任务记录。';
+              return;
+            }
+            for (const tk of tasks) {
+              const row = document.createElement('div');
+              row.className = 'task-row';
+              if (tk.url) {
+                const link = document.createElement('a');
+                link.href = tk.url;
+                link.target = '_blank';
+                link.rel = 'noopener noreferrer';
+                link.textContent = tk.title || tk.taskId;
+                row.appendChild(link);
+              } else {
+                const sp = document.createElement('span');
+                sp.textContent = tk.title || tk.taskId;
+                row.appendChild(sp);
+              }
+              const st = document.createElement('span');
+              st.className = 'mono';
+              st.style.color = tk.status === 'completed' ? '#4CC9B0' : '#FBBF24';
+              st.textContent = tk.status || '-';
+              row.appendChild(st);
+              tasksBox.appendChild(row);
+            }
+          });
+
           list.appendChild(item);
         }
       }
