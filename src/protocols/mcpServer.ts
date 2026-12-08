@@ -302,7 +302,7 @@ export class McpGateway {
     };
   }
 
-  private async handlePoolControl(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async handlePoolControl(args: Record<string, unknown>): Promise<Record<string, unknown>> {
     const action = String(args.action ?? '');
     const alias = typeof args.alias === 'string' ? args.alias.trim() : undefined;
 

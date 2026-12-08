@@ -279,3 +279,233 @@ test('resolveRunableModel maps selectable IDs, raw upstream IDs, and presets', (
   assert.equal(resolveRunableModel('bytedance/seedream/v5/pro/edit').upstreamId, 'bytedance/seedream/v5/pro/edit');
   assert.equal(resolveRunableModel('runable-seedream-5-pro').upstreamId, 'bytedance/seedream/v5/pro/text-to-image');
 });
+
+test('empty pool returns 503 preflight, image cache prunes by TTL/cap, and admin 3D APIs work', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'runable-bridge-ops-'));
+  const app = await createGatewayApp({ dataDir: tmpDir, host: '127.0.0.1', port: 0, maxCachedImages: 2, imageTtlHours: 72 });
+  const { port } = await app.start();
+  const base = `http://127.0.0.1:${port}`;
+  const key = app.store.getConfig().gatewayApiKey;
+  const adminPw = app.store.getConfig().adminPassword;
+
+  try {
+    // 1) Pre-flight 503 when pool has no healthy accounts
+    const img503 = await fetch(`${base}/v1/images/generations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+      body: JSON.stringify({ prompt: 'A red fox' })
+    });
+    assert.equal(img503.status, 503);
+    const chat503 = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+      body: JSON.stringify({ model: 'runable-image', messages: [{ role: 'user', content: 'A red fox' }] })
+    });
+    assert.equal(chat503.status, 503);
+
+    // 2) Image cache cap eviction (maxCachedImages = 2)
+    const r1 = await app.store.saveImage(Buffer.from('img-1'), 'image/png');
+    await new Promise((r) => setTimeout(r, 15));
+    const r2 = await app.store.saveImage(Buffer.from('img-2'), 'image/png');
+    await new Promise((r) => setTimeout(r, 15));
+    const r3 = await app.store.saveImage(Buffer.from('img-3'), 'image/png');
+    const pruned = await app.store.pruneExpiredImages();
+    assert.equal(pruned.remaining, 2);
+    assert.equal(await app.store.readImage(r1.id), null);
+    assert.notEqual(await app.store.readImage(r2.id), null);
+    assert.notEqual(await app.store.readImage(r3.id), null);
+
+    // 3) 3D Image Darkroom Admin UI + HEAD /admin + State / Pool Control / Cache Prune APIs
+    const headAdmin = await fetch(`${base}/admin`, { method: 'HEAD' });
+    assert.equal(headAdmin.status, 200);
+    const adminHtml = await fetch(`${base}/admin`);
+    assert.equal(adminHtml.status, 200);
+    const html = await adminHtml.text();
+    assert.match(html, /IMAGE DARKROOM/);
+    assert.match(html, /mountPaperCraftAdmin/);
+    assert.match(html, /setGalleryImages/);
+
+    await app.store.mutate((d) => {
+      d.accounts.push({
+        alias: 'ops-1',
+        accessToken: 'tok-ops',
+        status: 'HEALTHY',
+        priority: 1,
+        successCount: 0,
+        errorCount: 0,
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      });
+    });
+
+    const stateRes = await fetch(`${base}/admin/api/state`, {
+      headers: { Authorization: `Bearer ${adminPw}` }
+    });
+    assert.equal(stateRes.status, 200);
+    const st = (await stateRes.json()) as {
+      cache: { count: number };
+      recentImages: Array<{ id: string; url: string }>;
+      models: { allIds: string[] };
+      pool: { strategy: string };
+    };
+    assert.equal(st.cache.count, 2);
+    assert.equal(st.recentImages.length, 2);
+    assert.equal(st.models.allIds.length, ALL_RUNABLE_EXPOSED_MODEL_IDS.length);
+
+    const ctrlRes = await fetch(`${base}/admin/api/pool/control`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminPw}` },
+      body: JSON.stringify({ action: 'set_strategy', strategy: 'sequential_drain' })
+    });
+    assert.equal(ctrlRes.status, 200);
+    assert.equal(app.store.getConfig().strategy, 'sequential_drain');
+
+    const pruneRes = await fetch(`${base}/admin/api/cache/prune`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminPw}` },
+      body: JSON.stringify({ clearAll: true })
+    });
+    assert.equal(pruneRes.status, 200);
+    const pruneJson = (await pruneRes.json()) as { ok: boolean; removed: number; remaining: number };
+    assert.equal(pruneJson.ok, true);
+    assert.equal(pruneJson.removed, 2);
+    assert.equal(pruneJson.remaining, 0);
+  } finally {
+    await app.stop();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('mid-task 401 on runable_get_task refreshes OAuth token and succeeds', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'runable-bridge-refresh-'));
+  const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  let refreshedOnce = false;
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const auth = (init?.headers as Record<string, string> | undefined)?.Authorization || '';
+
+    if (url === 'https://api.runable.com/api/auth/oauth2/token') {
+      refreshedOnce = true;
+      return new Response(JSON.stringify({ access_token: 'tok-fresh', refresh_token: 'ref-2', expires_in: 3600 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    if (url === 'https://signed.e2b.app/refreshed.png') {
+      return new Response(fakePng, { status: 200, headers: { 'content-type': 'image/png' } });
+    }
+    if (url === 'https://api.runable.com/api/mcp') {
+      const req = JSON.parse(String(init?.body || '{}')) as { id?: number; method: string; params?: { name?: string } };
+      if (req.method === 'initialize') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: '2025-03-26' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'mcp-session-id': 'sess-r' }
+        });
+      }
+      if (req.method === 'notifications/initialized') return new Response('', { status: 204 });
+      if (req.method === 'tools/list') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: req.id,
+            result: {
+              tools: [
+                { name: 'runable_start_task', inputSchema: { type: 'object', properties: { prompt: { type: 'string' } } } },
+                { name: 'runable_get_task', inputSchema: { type: 'object', properties: { taskId: { type: 'string' }, mode: { type: 'string' } } } },
+                { name: 'runable_get_deliverable', inputSchema: { type: 'object', properties: { taskId: { type: 'string' }, name: { type: 'string' } } } }
+              ]
+            }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (req.method === 'tools/call') {
+        const name = req.params?.name;
+        if (name === 'runable_start_task') {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: req.id,
+              result: {
+                content: [{ type: 'text', text: 'Started' }],
+                structuredContent: { taskId: 'task-r1', status: 'working', working: true, deliverables: [] }
+              }
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        if (name === 'runable_get_task') {
+          if (auth !== 'Bearer tok-fresh') {
+            return new Response(JSON.stringify({ error: 'token expired' }), { status: 401, headers: { 'content-type': 'application/json' } });
+          }
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: req.id,
+              result: {
+                content: [{ type: 'text', text: 'Done' }],
+                structuredContent: {
+                  taskId: 'task-r1',
+                  status: 'completed',
+                  working: false,
+                  reply: 'Done after refresh',
+                  deliverables: [{ name: 'out.png', previewType: 'canvas' }]
+                }
+              }
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        if (name === 'runable_get_deliverable') {
+          assert.equal(auth, 'Bearer tok-fresh');
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: req.id,
+              result: {
+                content: [{ type: 'resource_link', name: 'out.png', uri: 'https://signed.e2b.app/refreshed.png', mimeType: 'image/png' }]
+              }
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+      }
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const app = await createGatewayApp({ dataDir: tmpDir, host: '127.0.0.1', port: 0, fetchImpl: mockFetch });
+  await app.store.mutate((d) => {
+    d.accounts.push({
+      alias: 'refresh-1',
+      accessToken: 'tok-old',
+      refreshToken: 'ref-1',
+      status: 'HEALTHY',
+      priority: 1,
+      successCount: 0,
+      errorCount: 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    });
+  });
+  const { port } = await app.start();
+  const base = `http://127.0.0.1:${port}`;
+  const key = app.store.getConfig().gatewayApiKey;
+
+  try {
+    const res = await fetch(`${base}/v1/images/generations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+      body: JSON.stringify({ prompt: 'Golden sunrise over mountains' })
+    });
+    assert.equal(res.status, 200);
+    const json = JSON.parse((await res.text()).trim()) as { data: Array<{ url: string }> };
+    assert.equal(refreshedOnce, true);
+    assert.equal(json.data.length, 1);
+    assert.equal(app.store.getAccounts()[0].accessToken, 'tok-fresh');
+  } finally {
+    await app.stop();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

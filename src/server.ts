@@ -12,10 +12,15 @@ export interface GatewayAppOptions {
   host?: string;
   port?: number;
   fetchImpl?: FetchLike;
+  imageTtlHours?: number;
+  maxCachedImages?: number;
 }
 
 export async function createGatewayApp(options?: GatewayAppOptions) {
-  const store = new StoreManager(options?.dataDir);
+  const store = new StoreManager(options?.dataDir, {
+    imageTtlHours: options?.imageTtlHours,
+    maxCachedImages: options?.maxCachedImages
+  });
   await store.init();
 
   const mcpClient = new UpstreamMcpClient({ fetchImpl: options?.fetchImpl });
@@ -60,6 +65,7 @@ export async function createGatewayApp(options?: GatewayAppOptions) {
       return { host, port: actualPort };
     },
     async stop() {
+      store.close();
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     }
   };
@@ -84,7 +90,8 @@ async function routeRequest(
       service: 'runable-bridge',
       accounts: accounts.length,
       healthy: accounts.filter((a) => a.status === 'HEALTHY').length,
-      upstreamTools: store.getData().upstreamTools.length
+      upstreamTools: store.getData().upstreamTools.length,
+      cachedImages: store.getImageCacheStats().count
     });
   }
 

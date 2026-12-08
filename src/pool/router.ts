@@ -35,6 +35,37 @@ export class PoolRouter {
     });
   }
 
+  async hasHealthyAccount(): Promise<boolean> {
+    const candidates = await this.selectCandidates();
+    return candidates.length > 0;
+  }
+
+  private async callToolWithTokenRefresh(
+    account: RunableAccount,
+    currentToken: string,
+    name: string,
+    args: Record<string, unknown>,
+    timeoutMs: number
+  ): Promise<{ token: string; result: ToolCallResult }> {
+    const latestAcc = this.store.getAccounts().find((a) => a.alias === account.alias) ?? account;
+    let token = currentToken;
+    if (latestAcc.expiresAt && latestAcc.expiresAt - Date.now() < 120_000 && latestAcc.refreshToken) {
+      token = await this.oauth.refreshAccessToken(latestAcc.alias);
+    }
+    try {
+      const result = await this.mcpClient.callTool(token, name, args, timeoutMs);
+      return { token, result };
+    } catch (err: unknown) {
+      if (err instanceof UpstreamError && err.httpStatus === 401 && latestAcc.refreshToken) {
+        this.mcpClient.clearSession(token);
+        const refreshed = await this.oauth.refreshAccessToken(latestAcc.alias);
+        const result = await this.mcpClient.callTool(refreshed, name, args, timeoutMs);
+        return { token: refreshed, result };
+      }
+      throw err;
+    }
+  }
+
   private async selectCandidates(preferredAlias?: string): Promise<RunableAccount[]> {
     await this.refreshRecoverableAccounts();
     const all = this.store
@@ -188,10 +219,11 @@ export class PoolRouter {
     const deliverableTool = tools.find((t) => t.name === 'runable_get_deliverable') || pickFilesTool(tools);
     const startArgs = buildPromptArgs(startTool, options.prompt);
 
-    const { account, token, value: initialRes } = await this.withAccountFailover(
+    const { account, token: initialToken, value: initialRes } = await this.withAccountFailover(
       options.preferredAlias,
       async (_acc, t) => await this.mcpClient.callTool(t, startTool.name, startArgs, 90_000)
     );
+    let activeToken = initialToken;
 
     let latestStruct = initialRes.structuredContent;
     let replyText = extractReplyText(initialRes);
@@ -212,7 +244,9 @@ export class PoolRouter {
           getTaskTool.name === 'runable_get_task'
             ? { taskId, mode: 'complete' }
             : buildTaskIdArgs(getTaskTool, taskId);
-        const doneRes = await this.mcpClient.callTool(token, getTaskTool.name, waitArgs, waitMs);
+        const called = await this.callToolWithTokenRefresh(account, activeToken, getTaskTool.name, waitArgs, waitMs);
+        activeToken = called.token;
+        const doneRes = called.result;
         latestStruct = doneRes.structuredContent ?? latestStruct;
         replyText = extractReplyText(doneRes) || replyText;
         collectImagesFromResult(doneRes, proseCandidates);
@@ -233,7 +267,9 @@ export class PoolRouter {
           getTaskTool.name === 'runable_get_task'
             ? { taskId, mode: 'snapshot' }
             : buildTaskIdArgs(getTaskTool, taskId);
-        const snapRes = await this.mcpClient.callTool(token, getTaskTool.name, snapArgs, 30_000);
+        const called = await this.callToolWithTokenRefresh(account, activeToken, getTaskTool.name, snapArgs, 30_000);
+        activeToken = called.token;
+        const snapRes = called.result;
         latestStruct = snapRes.structuredContent ?? latestStruct;
         replyText = extractReplyText(snapRes) || replyText;
         collectImagesFromResult(snapRes, proseCandidates);
@@ -246,11 +282,16 @@ export class PoolRouter {
     const deliverables = extractDeliverables(latestStruct);
     if (taskId && deliverableTool && deliverables.length > 0) {
       for (const d of deliverables) {
-        const delivRes = await this.mcpClient
-          .callTool(token, deliverableTool.name, { taskId, name: d.name }, 30_000)
-          .catch(() => null);
-        if (delivRes) {
-          collectImagesFromResult(delivRes, deliverableCandidates);
+        const called = await this.callToolWithTokenRefresh(
+          account,
+          activeToken,
+          deliverableTool.name,
+          { taskId, name: d.name },
+          30_000
+        ).catch(() => null);
+        if (called) {
+          activeToken = called.token;
+          collectImagesFromResult(called.result, deliverableCandidates);
         }
       }
     }
@@ -262,7 +303,7 @@ export class PoolRouter {
       taskId,
       toolUsed: startTool.name,
       routedAccount: account.alias,
-      token,
+      token: activeToken,
       deliverables,
       imageCandidates,
       rawResult: latestStruct ?? initialRes.raw

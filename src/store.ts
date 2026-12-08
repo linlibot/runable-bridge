@@ -9,13 +9,24 @@ export class StoreManager {
   readonly dataDir: string;
   readonly storePath: string;
   readonly imagesDir: string;
+  readonly imageTtlHours: number;
+  readonly maxCachedImages: number;
   private data: StoreData;
   private writeChain: Promise<void> = Promise.resolve();
+  private pruneTimer?: ReturnType<typeof setInterval>;
 
-  constructor(dataDir?: string) {
+  constructor(
+    dataDir?: string,
+    options?: {
+      imageTtlHours?: number;
+      maxCachedImages?: number;
+    }
+  ) {
     this.dataDir = dataDir || DEFAULT_DATA_DIR;
     this.storePath = path.join(this.dataDir, 'store.json');
     this.imagesDir = path.join(this.dataDir, 'images');
+    this.imageTtlHours = parseNonNegNumber(options?.imageTtlHours ?? process.env.RUNABLE_IMAGE_TTL_HOURS, 72);
+    this.maxCachedImages = parseNonNegNumber(options?.maxCachedImages ?? process.env.RUNABLE_MAX_CACHED_IMAGES, 500);
     this.data = this.createDefaultStore();
   }
 
@@ -64,6 +75,19 @@ export class StoreManager {
         throw err;
       }
       await this.flush();
+    }
+
+    await this.pruneExpiredImages();
+    this.pruneTimer = setInterval(() => {
+      void this.pruneExpiredImages().catch(() => undefined);
+    }, 30 * 60_000);
+    this.pruneTimer.unref();
+  }
+
+  close(): void {
+    if (this.pruneTimer) {
+      clearInterval(this.pruneTimer);
+      this.pruneTimer = undefined;
     }
   }
 
@@ -127,7 +151,65 @@ export class StoreManager {
     await this.mutate((d) => {
       d.images[fileName] = record;
     });
+    void this.pruneExpiredImages().catch(() => undefined);
     return record;
+  }
+
+  getImageCacheStats(): { count: number; totalBytes: number; ttlHours: number; maxCount: number } {
+    const entries = Object.values(this.data.images);
+    const totalBytes = entries.reduce((sum, rec) => sum + (rec.sizeBytes || 0), 0);
+    return {
+      count: entries.length,
+      totalBytes,
+      ttlHours: this.imageTtlHours,
+      maxCount: this.maxCachedImages
+    };
+  }
+
+  listRecentImages(limit = 8): CachedImageRecord[] {
+    return Object.values(this.data.images)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, limit);
+  }
+
+  async pruneExpiredImages(options?: {
+    maxAgeMs?: number;
+    maxCount?: number;
+    clearAll?: boolean;
+  }): Promise<{ removed: number; remaining: number; totalBytes: number }> {
+    const maxAgeMs = options?.maxAgeMs ?? (this.imageTtlHours > 0 ? this.imageTtlHours * 3600_000 : 0);
+    const maxCount = options?.maxCount ?? this.maxCachedImages;
+    const clearAll = Boolean(options?.clearAll);
+    const now = Date.now();
+
+    const toDelete: string[] = [];
+    await this.mutate((d) => {
+      const entries = Object.values(d.images).sort((a, b) => b.createdAt - a.createdAt);
+      const keep = new Set<string>();
+      for (const rec of entries) {
+        if (clearAll) {
+          toDelete.push(rec.id);
+          continue;
+        }
+        const expired = maxAgeMs > 0 && now - rec.createdAt > maxAgeMs;
+        const overCap = maxCount > 0 && keep.size >= maxCount;
+        if (expired || overCap) {
+          toDelete.push(rec.id);
+        } else {
+          keep.add(rec.id);
+        }
+      }
+      for (const id of toDelete) {
+        delete d.images[id];
+      }
+    });
+
+    for (const id of toDelete) {
+      await fs.rm(path.join(this.imagesDir, id), { force: true }).catch(() => undefined);
+    }
+
+    const stats = this.getImageCacheStats();
+    return { removed: toDelete.length, remaining: stats.count, totalBytes: stats.totalBytes };
   }
 
   async readImage(id: string): Promise<{ record: CachedImageRecord; bytes: Buffer } | null> {
@@ -141,6 +223,12 @@ export class StoreManager {
       return null;
     }
   }
+}
+
+function parseNonNegNumber(raw: unknown, fallback: number): number {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
 function mimeToExt(mime: string): string {

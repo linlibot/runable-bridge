@@ -94,6 +94,15 @@ export class OpenAiGateway {
       responseFormat: 'url' | 'b64_json';
     }
   ): Promise<void> {
+    if (!(await this.router.hasHealthyAccount())) {
+      return sendOpenAiError(
+        res,
+        503,
+        'No healthy Runable accounts available in pool. Authorize or re-enable an account in /admin.',
+        'service_unavailable_error'
+      );
+    }
+
     res.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-cache',
@@ -166,6 +175,15 @@ export class OpenAiGateway {
     const { prompt, referenceImages } = extractLastUserInput(rawMessages, Boolean(resolveRunableModel(model).isEdit));
     if (!prompt) {
       return sendOpenAiError(res, 400, 'messages must contain user text content', 'invalid_request_error', 'messages');
+    }
+
+    if (!(await this.router.hasHealthyAccount())) {
+      return sendOpenAiError(
+        res,
+        503,
+        'No healthy Runable accounts available in pool. Authorize or re-enable an account in /admin.',
+        'service_unavailable_error'
+      );
     }
 
     const stream = req.stream === true;
