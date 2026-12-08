@@ -1,0 +1,18 @@
+services:
+  runable-bridge:
+    build: .
+    container_name: runable-bridge
+    environment:
+      TZ: Asia/Shanghai
+      HOST: 0.0.0.0
+      PORT: 8788
+      RUNABLE_BRIDGE_DATA_DIR: /app/data
+      RUNABLE_PUBLIC_BASE_URL: ${RUNABLE_PUBLIC_BASE_URL:-}
+      RUNABLE_GATEWAY_API_KEY: ${RUNABLE_GATEWAY_API_KEY:-}
+      RUNABLE_ADMIN_PASSWORD: ${RUNABLE_ADMIN_PASSWORD:-}
+    restart: unless-stopped
+    init: true
+    ports:
+      - "8788:8788"
+    volumes:
+      - ./data:/app/data

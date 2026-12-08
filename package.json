@@ -1,0 +1,21 @@
+{
+  "name": "runable-bridge",
+  "version": "1.0.0",
+  "description": "Multi-account Runable MCP, OpenAI Image Generations & Chat Completions bridge with OAuth 2.1 pool",
+  "type": "module",
+  "main": "dist/src/cli.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/src/cli.js serve",
+    "test": "tsc && node --test dist/tests/*.test.js"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.24.3",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}
